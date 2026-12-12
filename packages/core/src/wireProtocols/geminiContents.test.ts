@@ -170,3 +170,11 @@ test('an error has Google\'s shape and status, and a stream reports it as an eve
     data: { error: { code: 502, message: 'The answer stopped', status: 'INTERNAL' } },
   });
 });
+
+test('the parts of the system instruction reach the model as paragraphs, so instructions do not run together', () => {
+  const { request } = geminiContents.read({
+    systemInstruction: { parts: [{ text: 'Answer in French.' }, { text: 'Keep it under 20 words.' }] },
+    contents: QUESTION,
+  }, URL_GENERATE);
+  assert.deepEqual(request.messages[0], { role: 'system', content: 'Answer in French.\n\nKeep it under 20 words.' });
+});

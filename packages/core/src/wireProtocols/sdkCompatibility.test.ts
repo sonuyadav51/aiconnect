@@ -226,6 +226,26 @@ test('the Vercel AI SDK reads an Anthropic answer its provider counted no tokens
   assert.deepEqual(errors, []);
 });
 
+// A site's instructions given as several system messages stay apart whichever provider the AI SDK writes for, as they
+// already do through chat completions, where each is a message of its own.
+test('the Vercel AI SDK keeps a site\'s system instructions apart through anthropic() and google()', async () => {
+  const instructions = [
+    { role: 'system' as const, content: 'Answer in French.' },
+    { role: 'system' as const, content: 'Keep it under 20 words.' },
+  ];
+  const models = [
+    (fetch: typeof globalThis.fetch) => createAnthropic({ apiKey: 'aiwallet', fetch })('claude-anything'),
+    (fetch: typeof globalThis.fetch) => createGoogleGenerativeAI({ apiKey: 'aiwallet', fetch })('gemini-anything'),
+  ];
+  for (const model of models) {
+    const wallet = scriptedWallet(textReply('Bonjour'));
+    await generateText({ model: model(wallet.fetch), instructions, prompt: 'Hi', maxRetries: 0 });
+    assert.deepEqual(wallet.requests[0].messages[0], {
+      role: 'system', content: 'Answer in French.\n\nKeep it under 20 words.',
+    });
+  }
+});
+
 test('Google Gen AI streams content and runs a function call round trip', async () => {
   const wallet = scriptedWallet(textReply('Bonjour'), toolReply(weatherCall));
   const client = new GoogleGenAI({ apiKey: 'aiwallet', httpOptions: { fetch: wallet.fetch } });

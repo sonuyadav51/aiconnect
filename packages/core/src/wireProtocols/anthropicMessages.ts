@@ -8,7 +8,7 @@
 // IGNORED lists the fields it leaves out because they change neither the shape nor the content of the answer. Any
 // other field gets a 400 that names it, a field Anthropic adds later too, until someone adds it to one of the lists.
 
-import { dataUrl, encodeBase64Text, textOf } from '../chatContent.ts';
+import { dataUrl, encodeBase64Text, instructionsText, textOf } from '../chatContent.ts';
 import type {
   ChatMessage, ChatResponse, ContentPart, FinishReason, JsonSchema, ResponseFormat, ToolCall, ToolChoice,
   ToolDefinition, ToolResultPart, Usage,
@@ -172,7 +172,7 @@ function readAssistant(blocks: WireBlock[], names: Map<string, string>): ChatMes
 
 function readMessages(body: MessagesBody): ChatMessage[] {
   const names = new Map<string, string>();
-  const system = textOf(blocksOf(body.system, 'system').map(partOf));
+  const system = instructionsText(blocksOf(body.system, 'system').map(partOf));
   const conversation = objectList(body.messages, 'messages').flatMap((message) => (message.role === 'assistant'
     ? [readAssistant(blocksOf(message.content), names)]
     : readUser(blocksOf(message.content), names)));
