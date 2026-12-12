@@ -244,6 +244,26 @@ test('Google Gen AI streams content and runs a function call round trip', async 
   assert.deepEqual(wallet.requests[1].tools, [{ name: 'weather', description: '', inputSchema: WEATHER_SCHEMA }]);
 });
 
+// A chat of the SDK keeps each streamed answer in its history and sends it with the next message, so the wallet reads
+// the whole exchange: the earlier question, then the answer as one assistant message.
+test('a Google Gen AI chat keeps a streamed answer in the history it sends with the next message', async () => {
+  const wallet = scriptedWallet(textReply('Dune costs 12 EUR.'), textReply('Yes, in stock.'));
+  const client = new GoogleGenAI({ apiKey: 'aiwallet', httpOptions: { fetch: wallet.fetch } });
+  const chat = client.chats.create({ model: 'gemini-anything' });
+  let text = '';
+  for await (const chunk of await chat.sendMessageStream({ message: 'How much is Dune?' })) {
+    text += chunk.text ?? '';
+  }
+  assert.equal(text, 'Dune costs 12 EUR.');
+  const next = await chat.sendMessage({ message: 'Is it in stock?' });
+  assert.equal(next.text, 'Yes, in stock.');
+  assert.deepEqual(wallet.requests[1].messages, [
+    { role: 'user', content: 'How much is Dune?' },
+    { role: 'assistant', content: 'Dune costs 12 EUR.' },
+    { role: 'user', content: 'Is it in stock?' },
+  ]);
+});
+
 // The stream opened with the first text, so the failure comes as an event of the stream, which the SDK raises as
 // the error of its status where a stream that breaks gives it no status or message.
 test('a wallet failure once Gemini\'s stream began becomes Google Gen AI\'s error of its status', async () => {
