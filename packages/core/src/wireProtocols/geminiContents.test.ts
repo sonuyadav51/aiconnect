@@ -123,6 +123,20 @@ test('a cache stored by Google is refused, since the model would answer without 
   });
 });
 
+test('a setting of generationConfig no list holds is refused with a 400 naming it, and an ignored one passes', () => {
+  const read = (generationConfig: Record<string, unknown>) => geminiContents.read(
+    { contents: QUESTION, generationConfig }, URL_GENERATE,
+  ).request.options;
+  assert.throws(() => read({ logprobs: 3 }), {
+    status: 400, message: 'AI Wallet does not take the field generationConfig.logprobs',
+  });
+  assert.throws(() => read({ speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Kore' } } } }), {
+    status: 400, message: 'AI Wallet does not take the field generationConfig.speechConfig',
+  });
+  const options = read({ temperature: 0.4, seed: 7, topK: 40, thinkingConfig: { thinkingBudget: 1024 } });
+  assert.equal(options?.temperature, 0.4);
+});
+
 test('a function response carries the images of its parts after its response, and refuses a file there', () => {
   const contents = [
     ...QUESTION,
@@ -146,6 +160,28 @@ test('a function response carries the images of its parts after its response, an
   assert.throws(() => geminiContents.read({ contents, tools }, URL_GENERATE), {
     status: 400, message: 'AI Wallet does not take files inside tool results',
   });
+});
+
+test('a function response with an error reads as a failed tool\'s result, as Gemini reads its error key', () => {
+  const resultOf = (functionResponse: Record<string, unknown>) => geminiContents.read({
+    contents: [
+      ...QUESTION,
+      { role: 'model', parts: [{ functionCall: { id: 'c1', name: 'cover', args: {} } }] },
+      { role: 'user', parts: [{ functionResponse: { id: 'c1', name: 'cover', ...functionResponse } }] },
+    ],
+  }, URL_GENERATE).request.messages.at(-1)?.content;
+  assert.equal(resultOf({ response: { name: 'cover', error: 'No such cover' } }),
+    'Tool error: {"name":"cover","error":"No such cover"}');
+  // Google's Gen AI SDK sends an MCP tool's failed result as the error.
+  const failure = { error: { content: [{ type: 'text', text: 'No such cover' }], isError: true } };
+  assert.equal(resultOf({ response: failure }), `Tool error: ${JSON.stringify(failure)}`);
+  for (const error of [null, '', false]) {
+    assert.equal(resultOf({ response: { title: 'Dune', error } }), JSON.stringify({ title: 'Dune', error }));
+  }
+  const image = { inlineData: { mimeType: 'image/png', data: 'iVBO' } };
+  assert.deepEqual(resultOf({ response: { error: 'Blurred' }, parts: [image] }), [
+    { type: 'text', text: 'Tool error: {"error":"Blurred"}' }, { type: 'image', url: 'data:image/png;base64,iVBO' },
+  ]);
 });
 
 test('an image or audio answer is refused with a 400, since the wallet answers in text only', () => {
