@@ -3,15 +3,20 @@
 // as plain data events of the same response shape; the last one carries the tool calls, the
 // finish reason and the token counts. Gemini may leave tool call ids out: calls then get one in
 // order, and each result answers the first open call of its name. A function response carries its images in its
-// `parts`. A failure once the stream began is one more data event holding the error in Google's shape.
-// HONOURED lists the top level fields the reader takes into the request, `generationConfig` with checks of its values.
-// IGNORED lists the fields it leaves out because they change neither the shape nor the content of the answer. Any
-// other field gets a 400 that names it, a field Google adds later too, until someone adds it to one of the lists.
+// `parts`, and one with an `error` reads as a failed tool's result. A failure once the stream began is one more data
+// event holding the error in Google's shape.
+// HONOURED lists the top level fields the reader takes into the request, and IGNORED the fields it leaves out: those
+// that change neither the shape nor the content of the answer, and `safetySettings`, which tunes Google's filters with
+// a setting the wallet's chat format has no place for. The settings inside `generationConfig` have their own two
+// lists, GENERATION_HONOURED with checks of their values, and GENERATION_IGNORED for `seed`, `topK`, the penalties and
+// `thinkingConfig`, which the model answers without. Any other field, at the top level or inside `generationConfig`,
+// gets a 400 that names it, a field Google adds later too, until someone adds it to one of the lists.
 
-import { textOf } from '../chatContent.ts';
+import { instructionsText, textOf } from '../chatContent.ts';
 import type {
   ChatMessage, ChatResponse, ContentPart, FinishReason, JsonSchema, ToolCall, ToolDefinition, ToolResultPart, Usage,
 } from '../types.ts';
+import { toolError } from '../toolError.ts';
 import { WalletRequestError } from '../walletProvider.ts';
 import type { EventWriter } from './eventStream.ts';
 import type { WalletAnswer } from './walletAnswer.ts';
@@ -27,7 +32,7 @@ interface WirePart {
   inlineData?: { mimeType: string; data: string; displayName?: string };
   fileData?: { mimeType?: string; fileUri: string };
   functionCall?: { id?: string; name: string; args?: Record<string, unknown> };
-  functionResponse?: { id?: string; name: string; response?: unknown; parts?: unknown[] };
+  functionResponse?: { id?: string; name: string; response?: Record<string, unknown>; parts?: unknown[] };
 }
 
 interface WireContent {
@@ -70,8 +75,6 @@ interface Reading {
   messages: ChatMessage[];
   open: ToolCall[];
   calls: number;
-  // Whether the content read last was the model's, so the next one of the model continues the same answer.
-  inModel: boolean;
 }
 
 const FINISH_REASONS: Record<FinishReason, string> = {
@@ -87,10 +90,28 @@ const TEXT_MODALITIES = new Set(['TEXT', 'MODALITY_UNSPECIFIED']);
 // is named by the path.
 const HONOURED = new Set(['contents', 'systemInstruction', 'tools', 'toolConfig', 'generationConfig']);
 
-// The others label the request, pick its service tier or say whether Google logs it.
-const IGNORED = new Set(['labels', 'serviceTier', 'store']);
+// The first ones label the request, pick its service tier or say whether Google logs it. `safetySettings` sets how
+// strictly Google's filters block an answer: the account's own filters apply.
+const IGNORED = new Set(['labels', 'serviceTier', 'store', 'safetySettings']);
 
 const FIELDS: RequestFields = { honoured: HONOURED, ignored: IGNORED };
+
+// The settings of `generationConfig` the reader takes, the answer's type and count with checks of their values.
+const GENERATION_HONOURED = new Set([
+  'maxOutputTokens', 'temperature', 'topP', 'stopSequences', 'responseLogprobs', 'candidateCount', 'responseMimeType',
+  'responseSchema', 'responseJsonSchema', 'responseModalities',
+]);
+
+// `seed`, `topK`, the penalties and `thinkingConfig` tune the sampling and the thinking of the model, which answers on
+// its account's defaults and on the thinking effort the visitor set in the wallet. `mediaResolution` sets how many
+// tokens an image costs, `enableEnhancedCivicAnswers` asks Google's models for fuller answers on elections, and the
+// routing settings pick the model on Google's side, as the path's model does.
+const GENERATION_IGNORED = new Set([
+  'seed', 'topK', 'presencePenalty', 'frequencyPenalty', 'thinkingConfig', 'mediaResolution',
+  'enableEnhancedCivicAnswers', 'routingConfig', 'modelSelectionConfig',
+]);
+
+const GENERATION_FIELDS: RequestFields = { honoured: GENERATION_HONOURED, ignored: GENERATION_IGNORED };
 
 const TOOL_MODES: Record<string, ToolMode> = { AUTO: 'auto', NONE: 'none', ANY: 'required', VALIDATED: 'auto' };
 
@@ -164,8 +185,6 @@ function partOf(part: WirePart): ContentPart {
   throw unsupported(`the ${Object.keys(part).join(', ')} part`);
 }
 
-// Consecutive model contents are one answer: a chat of Google's Gen AI SDK keeps a streamed answer in its history as
-// one content per chunk, so they join into one assistant message rather than one message for each piece of text.
 function readModel(reading: Reading, parts: WirePart[]): void {
   const toolCalls: ToolCall[] = parts.filter((part) => part.functionCall).map((part) => {
     const { id, name, args } = part.functionCall!;
@@ -174,15 +193,6 @@ function readModel(reading: Reading, parts: WirePart[]): void {
   });
   reading.open.push(...toolCalls);
   const content = textOf(parts.filter((part) => !part.functionCall).map(partOf));
-  const previous = reading.inModel ? reading.messages.at(-1) : undefined;
-  if (previous?.role === 'assistant') {
-    previous.content = `${previous.content}${content}`;
-    const calls = [...(previous.toolCalls ?? []), ...toolCalls];
-    if (calls.length) {
-      previous.toolCalls = calls;
-    }
-    return;
-  }
   reading.messages.push({ role: 'assistant', content, ...(toolCalls.length ? { toolCalls } : {}) });
 }
 
@@ -195,9 +205,12 @@ function answeredCall(reading: Reading, response: NonNullable<WirePart['function
 }
 
 // A function response as a tool result: its response as JSON, then the images of its `parts`, which hold media
-// only (`FunctionResponsePart` in @google/genai). A file there is refused.
+// only (`FunctionResponsePart` in @google/genai). A file there is refused. A response with an `error`, which Gemini
+// reads as the call's failure and the Vercel AI SDK's google() models send for a tool that threw, leads with the
+// tool error's prefix, as the Anthropic protocol reads `is_error`.
 function functionResult(response: NonNullable<WirePart['functionResponse']>): string | ToolResultPart[] {
-  const text = JSON.stringify(response.response ?? {});
+  const json = JSON.stringify(response.response ?? {});
+  const text = response.response?.error ? toolError(json) : json;
   const media = objectList(response.parts, 'parts').map((part) => partOf(part as WirePart));
   return media.length ? toolResultContent([{ type: 'text', text }, ...media]) : text;
 }
@@ -215,23 +228,38 @@ function readUser(reading: Reading, parts: WirePart[]): void {
   }
 }
 
+// Consecutive model contents are one answer: a chat of Google's Gen AI SDK keeps a streamed answer in its history as
+// one content per chunk, so their parts are read as one assistant message rather than one message per piece of text.
+// The contents are copied, so the app's body stays as it sent it.
+function turns(contents: WireContent[]): WireContent[] {
+  const merged: WireContent[] = [];
+  for (const content of contents) {
+    const last = merged.at(-1);
+    if (last?.role === 'model' && content.role === 'model') {
+      last.parts = [...objectList(last.parts, 'parts'), ...objectList(content.parts, 'parts')];
+    } else {
+      merged.push({ ...content });
+    }
+  }
+  return merged;
+}
+
 // Thought parts hold the provider's own reasoning, which another account cannot read.
 function readMessages(body: GenerateBody): ChatMessage[] {
-  const reading: Reading = { messages: [], open: [], calls: 0, inModel: false };
+  const reading: Reading = { messages: [], open: [], calls: 0 };
   const system = typeof body.systemInstruction === 'string'
     ? body.systemInstruction
-    : textOf(objectList(body.systemInstruction?.parts, 'parts').map(partOf));
+    : instructionsText(objectList(body.systemInstruction?.parts, 'parts').map(partOf));
   if (system) {
     reading.messages.push({ role: 'system', content: system });
   }
-  for (const content of objectList(body.contents, 'contents')) {
+  for (const content of turns(objectList(body.contents, 'contents'))) {
     const parts = objectList(content.parts, 'parts').filter((part) => !part.thought);
     if (content.role === 'model') {
       readModel(reading, parts);
     } else {
       readUser(reading, parts);
     }
-    reading.inModel = content.role === 'model';
   }
   return reading.messages;
 }
@@ -288,6 +316,7 @@ function refuseUntakenConfig(raw: Record<string, unknown>): void {
     throw unsupported(`answers of type ${mimeType}; ask for application/json with a schema instead`);
   }
   refuseUnlistedFields(raw, FIELDS);
+  refuseUnlistedFields(generation as Record<string, unknown>, GENERATION_FIELDS, 'generationConfig');
 }
 
 function read(raw: Record<string, unknown>, url: URL): WireRequest {
